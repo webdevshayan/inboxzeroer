@@ -1,0 +1,25 @@
+node_modules/
+.next/
+out/
+build/
+dist/
+
+# env & secrets — never commit
+.env
+.env.local
+.env*.local
+
+# local databases
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+local.db*
+
+# misc
+.DS_Store
+*.pem
+npm-debug.log*
+.vercel
+*.tsbuildinfo
+next-env.d.ts
