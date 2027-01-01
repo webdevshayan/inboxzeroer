@@ -1,0 +1,92 @@
+name: provision-turso
+# One-time infra provisioning for all three sibling projects: creates the
+# production Turso databases (inboxzeroer-prod, formless-prod, statusdawg-prod)
+# and per-database auth tokens, storing them as repo secrets on each repo.
+# Idempotent — 409 means the database exists and is treated as success.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      LOCATION: ams
+      GROUP: ddefault
+    strategy:
+      matrix:
+        include:
+          - { db: inboxzeroer-prod, repo: webdevshayan/inboxzeroer }
+          - { db: formless-prod, repo: webdevshayan/formless }
+          - { db: statusdawg-prod, repo: webdevshayan/statusdawg }
+    steps:
+      - name: Ensure database exists (create or tolerate 409)
+        id: db
+        env:
+          TURSO_API_TOKEN: ${{ secrets.TURSO_API_TOKEN }}
+          DB_NAME: ${{ matrix.db }}
+        run: |
+          set -euo pipefail
+          AUTH="Authorization: Bearer $TURSO_API_TOKEN"
+          ORG=$(curl -sSf -H "$AUTH" https://api.turso.tech/v1/organizations \
+            | jq -r 'if type=="array" then .[0].slug else .organizations[0].slug end')
+          HTTP=$(curl -s -o /tmp/create.json -w '%{http_code}' -X POST -H "$AUTH" -H 'content-type: application/json' \
+            -d "{\"name\":\"$DB_NAME\",\"group\":\"$GROUP\"}" \
+            "https://api.turso.tech/v1/organizations/$ORG/databases")
+          if [ "$HTTP" = "200" ] || [ "$HTTP" = "201" ]; then
+            echo "database created"
+          elif [ "$HTTP" = "409" ]; then
+            echo "database already exists - continuing"
+          else
+            echo "create failed HTTP $HTTP"; cat /tmp/create.json; exit 1
+          fi
+          HOSTNAME=$(curl -sSf -H "$AUTH" "https://api.turso.tech/v1/organizations/$ORG/databases/$DB_NAME" \
+            | jq -r '.database.hostname // .hostname // .[0].hostname')
+          [ -n "$HOSTNAME" ] && [ "$HOSTNAME" != "null" ] || { echo "hostname resolve failed"; exit 1; }
+          echo "url=libsql://$HOSTNAME" >> "$GITHUB_OUTPUT"
+      - name: Mint database-scoped token and store secrets
+        env:
+          TURSO_API_TOKEN: ${{ secrets.TURSO_API_TOKEN }}
+          GH_TOKEN: ${{ secrets.OPS_GH_TOKEN }}
+          DB_NAME: ${{ matrix.db }}
+          DB_URL: ${{ steps.db.outputs.url }}
+          REPO: ${{ matrix.repo }}
+        run: |
+          set -euo pipefail
+          AUTH="Authorization: Bearer $TURSO_API_TOKEN"
+          ORG=$(curl -sSf -H "$AUTH" https://api.turso.tech/v1/organizations \
+            | jq -r 'if type=="array" then .[0].slug else .organizations[0].slug end')
+          TOKEN=""
+          for i in 1 2 3; do
+            TOKEN=$(curl -sS -X POST -H "$AUTH" \
+              "https://api.turso.tech/v1/organizations/$ORG/databases/$DB_NAME/auth/tokens" \
+              | jq -r '.jwt // .token' || true)
+            if [ -n "$TOKEN" ] && [ "$TOKEN" != "null" ]; then break; fi
+            echo "token mint attempt $i failed"; sleep 5
+          done
+          [ -n "$TOKEN" ] && [ "$TOKEN" != "null" ] || { echo "token mint failed"; exit 1; }
+          printf '%s' "$TOKEN" | gh secret set TURSO_AUTH_TOKEN --repo "$REPO"
+          gh secret set TURSO_DATABASE_URL --repo "$REPO" --body "$DB_URL"
+          echo "secrets stored on $REPO"
+      - name: Verify data-plane auth (SELECT 1)
+        if: matrix.db == 'inboxzeroer-prod'
+        env:
+          TURSO_API_TOKEN: ${{ secrets.TURSO_API_TOKEN }}
+          DB_URL: ${{ steps.db.outputs.url }}
+          DB_NAME: ${{ matrix.db }}
+        run: |
+          set -euo pipefail
+          AUTH="Authorization: Bearer $TURSO_API_TOKEN"
+          ORG=$(curl -sSf -H "$AUTH" https://api.turso.tech/v1/organizations \
+            | jq -r 'if type=="array" then .[0].slug else .organizations[0].slug end')
+          TOKEN=$(curl -sSf -X POST -H "$AUTH" \
+            "https://api.turso.tech/v1/organizations/$ORG/databases/$DB_NAME/auth/tokens" \
+            | jq -r '.jwt // .token')
+          CODE=$(curl -s -o /tmp/pipeline.json -w '%{http_code}' -X POST "$DB_URL/v2/pipeline" \
+            -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+            -d '{"requests":[{"type":"execute","stmt":{"sql":"SELECT 1 AS one"}},{"type":"close"}]}')
+          echo "libsql pipeline HTTP $CODE"
+          grep -q '"type":"OK"' /tmp/pipeline.json && echo "data-plane auth OK"
