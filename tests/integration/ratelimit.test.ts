@@ -4,7 +4,7 @@ import { POST as syncRoute } from "@/app/api/accounts/[id]/sync/route";
 import { seedUser } from "@/lib/auth/users";
 import { getDb } from "@/lib/db/client";
 import { accounts } from "@/lib/db/schema";
-import { resetRateLimits } from "@/lib/ratelimit";
+import { bucketCount, rateLimit, RATE_LIMIT_MAX_BUCKETS, resetRateLimits } from "@/lib/ratelimit";
 import {
   api,
   ensureMigrated,
@@ -70,6 +70,33 @@ beforeAll(async () => {
 });
 
 beforeEach(() => resetRateLimits());
+
+describe("bucket pruning (QA LOW-1)", () => {
+  it("bounds the map size even when every key is live", () => {
+    resetRateLimits();
+    for (let i = 0; i < RATE_LIMIT_MAX_BUCKETS + 500; i += 1) {
+      rateLimit(`live:${i}`, 5, 60_000, 1_000_000); // never expires within this test
+    }
+    expect(bucketCount()).toBeLessThanOrEqual(RATE_LIMIT_MAX_BUCKETS + 1);
+  });
+
+  it("prunes expired buckets on the first write past the cap", () => {
+    resetRateLimits();
+    for (let i = 0; i < RATE_LIMIT_MAX_BUCKETS + 100; i += 1) {
+      rateLimit(`stale:${i}`, 5, 1_000, 1_000_000);
+    }
+    expect(bucketCount()).toBeLessThanOrEqual(RATE_LIMIT_MAX_BUCKETS + 1);
+    // a minute later every old window is expired; the write triggers the prune
+    const verdict = rateLimit("fresh:key", 5, 1_000, 1_060_000);
+    expect(verdict.ok).toBe(true);
+    expect(bucketCount()).toBe(1); // only the fresh bucket survived
+  });
+
+  it("an old key re-requests cleanly after its bucket was pruned", () => {
+    const again = rateLimit("stale:0", 5, 1_000, 1_060_000);
+    expect(again.ok).toBe(true); // fresh window, not a poisoned carry-over
+  });
+});
 
 describe("sync rate limit (6/hour/user)", () => {
   it("consumes budget per user regardless of outcome; 7th is 429", async () => {
