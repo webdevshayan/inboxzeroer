@@ -20,3 +20,11 @@ describe("next.config security headers", () => {
     expect(nextConfig.poweredByHeader).toBe(false);
   });
 });
+
+// Gate (LOW-3): auth-gated self-hosted tool — every crawler is disallowed.
+describe("robots", () => {
+  it("disallows every user agent on every route", async () => {
+    const { default: robots } = await import("../../src/app/robots");
+    expect(robots()).toEqual({ rules: [{ userAgent: "*", disallow: "/" }] });
+  });
+});
