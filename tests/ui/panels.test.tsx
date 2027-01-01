@@ -4,6 +4,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import EmailList from "@/components/email-list";
 import DraftReview from "@/components/draft-review";
 import DigestView from "@/components/digest-view";
+import AccountManager from "@/components/account-manager";
+import RuleManager from "@/components/rule-manager";
 import { fetchJson } from "@/components/fetch-state";
 
 // Gate (MED-2): fetch failures must render a visible error with retry —
@@ -120,5 +122,99 @@ describe("fetchJson", () => {
   it("throws FetchHttpError with the status on non-2xx", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("boom", { status: 502 })));
     await expect(fetchJson("/api/x")).rejects.toMatchObject({ name: "FetchHttpError", status: 502 });
+  });
+});
+
+const ACCOUNT = {
+  id: "a1",
+  imapHost: "imap.example.com",
+  imapPort: 993,
+  imapUser: "me@example.com",
+  createdAt: 1,
+};
+
+describe("AccountManager (MED-3)", () => {
+  it("shows a friendly inline error when the IMAP server is unreachable (502)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if ((init?.method ?? "GET") === "GET") return new Response(JSON.stringify([]), { status: 200 });
+      return new Response(
+        JSON.stringify({ error: "IMAP connect or auth failed", code: "IMAP_UNREACHABLE" }),
+        { status: 502 },
+      );
+    }));
+    render(<AccountManager />);
+    await screen.findByText("No accounts connected yet.");
+    fireEvent.change(screen.getByLabelText("IMAP host"), { target: { value: "imap.example.com" } });
+    fireEvent.change(screen.getByLabelText("IMAP user"), { target: { value: "me@example.com" } });
+    fireEvent.change(screen.getByLabelText("App password"), { target: { value: "app-pass" } });
+    fireEvent.click(screen.getByText("Connect"));
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("Couldn't reach that IMAP server"));
+  });
+
+  it("adds an account through POST /api/accounts and refreshes the list", async () => {
+    let created = false;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url) !== "/api/accounts") throw new Error(`unexpected fetch ${url}`);
+      if ((init?.method ?? "GET") === "GET") {
+        return new Response(JSON.stringify(created ? [ACCOUNT] : []), { status: 200 });
+      }
+      created = true;
+      return new Response(JSON.stringify(ACCOUNT), { status: 201 });
+    }));
+    render(<AccountManager />);
+    await screen.findByText("No accounts connected yet.");
+    fireEvent.change(screen.getByLabelText("IMAP host"), { target: { value: "imap.example.com" } });
+    fireEvent.change(screen.getByLabelText("IMAP user"), { target: { value: "me@example.com" } });
+    fireEvent.change(screen.getByLabelText("App password"), { target: { value: "app-pass" } });
+    fireEvent.click(screen.getByText("Connect"));
+    await waitFor(() => expect(screen.getByText("me@example.com")).toBeTruthy());
+    expect((screen.getByLabelText("IMAP host") as HTMLInputElement).value).toBe(""); // form reset
+  });
+});
+
+describe("RuleManager (MED-3)", () => {
+  it("adds a rule, lists it, deletes it through /api/rules", async () => {
+    let rules: { id: string; type: string; config: Record<string, string>; createdAt: number }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      const method = init?.method ?? "GET";
+      if (u === "/api/rules" && method === "GET") {
+        return new Response(JSON.stringify({ items: rules }), { status: 200 });
+      }
+      if (u === "/api/rules" && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as { type: string; config: Record<string, string> };
+        const rule = { id: "r1", createdAt: 1, ...body };
+        rules = [...rules, rule];
+        return new Response(JSON.stringify(rule), { status: 201 });
+      }
+      if (u.startsWith("/api/rules/") && method === "DELETE") {
+        rules = rules.filter((r) => u !== `/api/rules/${r.id}`);
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`unexpected fetch ${method} ${u}`);
+    }));
+    render(<RuleManager />);
+    await screen.findByText("No rules yet.");
+    fireEvent.change(screen.getByLabelText("address"), { target: { value: "boss@example.com" } });
+    fireEvent.click(screen.getByText("Add rule"));
+    await screen.findByText("VIP sender: boss@example.com");
+    fireEvent.click(screen.getByLabelText("Delete rule VIP sender: boss@example.com"));
+    await waitFor(() => expect(screen.getByText("No rules yet.")).toBeTruthy());
+  });
+
+  it("blocks an empty config field client-side instead of a doomed request", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      if ((init?.method ?? "GET") === "GET") {
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      }
+      throw new Error("no request should be made for an empty field");
+    }));
+    render(<RuleManager />);
+    await screen.findByText("No rules yet.");
+    fireEvent.click(screen.getByText("Add rule"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("required");
+    expect(screen.queryByText("Add rule")).toBeTruthy(); // form still present
   });
 });

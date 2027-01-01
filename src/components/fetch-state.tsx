@@ -30,6 +30,7 @@ export async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = 
     const work = (async () => {
       const res = await fetch(url, { ...init, signal: controller.signal });
       if (!res.ok) throw new FetchHttpError(res.status);
+      if (res.status === 204) return undefined as T; // no content to parse
       return (await res.json()) as T;
     })();
     return await Promise.race([work, deadline]);
