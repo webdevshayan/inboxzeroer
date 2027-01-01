@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { ErrorBanner, fetchJson } from "@/components/fetch-state";
 
 interface DigestPayload {
   generatedAt: number;
@@ -10,34 +11,68 @@ interface DigestPayload {
   approvedDrafts: { id: string; sender: string; subject: string }[];
 }
 
-async function fetchDigest(): Promise<DigestPayload | null> {
-  const res = await fetch("/api/digest");
-  if (!res.ok) return null;
-  return (await res.json()) as DigestPayload;
+type DigestState =
+  | { phase: "loading" }
+  | { phase: "ready"; digest: DigestPayload }
+  | { phase: "error" };
+
+type DigestResult = { ok: true; digest: DigestPayload } | { ok: false };
+
+/** Fetch the digest; failures are returned, not thrown. */
+async function requestDigest(): Promise<DigestResult> {
+  try {
+    return { ok: true, digest: await fetchJson<DigestPayload>("/api/digest") };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function toState(result: DigestResult): DigestState {
+  return result.ok ? { phase: "ready", digest: result.digest } : { phase: "error" };
 }
 
 // Digest view: label counts, VIP items (sender+subject only), draft counts.
-// Plain-text rendering through React interpolation (xss gate).
+// Plain-text rendering through React interpolation (xss gate). Fetch failures
+// surface as an error with retry — "Loading digest…" can never hang forever.
 export default function DigestView() {
-  const [digest, setDigest] = useState<DigestPayload | null>(null);
+  const [state, setState] = useState<DigestState>({ phase: "loading" });
+  const [runError, setRunError] = useState(false);
 
-  useEffect(() => {
-    let alive = true;
-    void fetchDigest().then((next) => {
-      if (alive) setDigest(next);
-    });
-    return () => {
-      alive = false;
-    };
+  const load = useCallback(() => {
+    void requestDigest().then((result) => setState(toState(result)));
   }, []);
 
+  useEffect(() => {
+    // Outcome state lands inside the .then boundary only (no synchronous
+    // setState in the effect body — react-hooks/set-state-in-effect).
+    void requestDigest().then((result) => setState(toState(result)));
+  }, [load]);
+
   async function runNow() {
-    await fetch("/api/digest/run", { method: "POST" });
-    setDigest(await fetchDigest());
+    setRunError(false);
+    try {
+      await fetchJson("/api/digest/run", { method: "POST" });
+      load();
+    } catch {
+      setRunError(true); // keep the currently loaded digest on screen
+    }
   }
 
-  if (!digest) return <p className="text-sm text-slate-400">Loading digest…</p>;
+  if (state.phase === "loading") return <p className="text-sm text-slate-400">Loading digest…</p>;
 
+  if (state.phase === "error") {
+    return (
+      <ErrorBanner
+        message="Couldn't load the digest — the server request failed."
+        onRetry={() => {
+          setState({ phase: "loading" });
+          load();
+        }}
+      />
+    );
+  }
+
+  const { digest } = state;
   return (
     <section className="space-y-4 text-sm">
       <div className="flex items-center justify-between">
@@ -48,6 +83,11 @@ export default function DigestView() {
           Run digest now
         </button>
       </div>
+      {runError && (
+        <p role="alert" className="text-sm text-red-300">
+          Couldn&apos;t run the digest — the server request failed. Try again.
+        </p>
+      )}
       <div className="rounded-lg bg-slate-900 p-4">
         <h2 className="mb-2 font-medium">Label counts</h2>
         <ul>
