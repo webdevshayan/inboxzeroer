@@ -38,6 +38,16 @@ function fetchTransport(url: string, init: RequestInit): Promise<Response> {
   return fetch(url, init);
 }
 
+/** Parses the OpenAI-compatible envelope: JSON content inside choices[0]. */
+async function parseChatContent(res: Response): Promise<Record<string, unknown>> {
+  const data = (await res.json()) as {
+    choices?: { message?: { content?: string } }[];
+  };
+  const content = data.choices?.[0]?.message?.content;
+  if (typeof content !== "string") throw llmError();
+  return JSON.parse(content) as Record<string, unknown>;
+}
+
 async function requestOnce(
   cfg: LlmConfig,
   messages: ChatMessage[],
@@ -60,12 +70,7 @@ async function requestOnce(
       signal: controller.signal,
     });
     if (!res.ok) throw llmError();
-    const data = (await res.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    const content = data.choices?.[0]?.message?.content;
-    if (typeof content !== "string") throw llmError();
-    return JSON.parse(content) as Record<string, unknown>;
+    return await parseChatContent(res);
   } catch (err) {
     if (controller.signal.aborted) throw new LlmTimeoutError();
     throw err; // genuine transport/parse failure — caller decides on retry

@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { ErrorBanner, fetchJson } from "@/components/fetch-state";
 
 interface DraftItem {
   id: string;
@@ -14,43 +15,65 @@ interface DraftDetail extends DraftItem {
   body: string;
 }
 
-async function fetchPendingDrafts(): Promise<DraftItem[]> {
-  const res = await fetch("/api/drafts?status=pending");
-  if (!res.ok) return [];
-  const data = (await res.json()) as { items: DraftItem[] };
-  return data.items;
+type ListState = { phase: "loading" } | { phase: "ready"; items: DraftItem[] } | { phase: "error" };
+const LOADING: ListState = { phase: "loading" };
+
+type DraftResult = { ok: true; items: DraftItem[] } | { ok: false };
+
+/** Fetch pending drafts; failures are returned, not thrown. */
+async function requestPendingDrafts(): Promise<DraftResult> {
+  try {
+    const data = await fetchJson<{ items: DraftItem[] }>("/api/drafts?status=pending");
+    return { ok: true, items: data.items };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function toState(result: DraftResult): ListState {
+  return result.ok ? { phase: "ready", items: result.items } : { phase: "error" };
 }
 
 // Draft bodies are PLAIN TEXT rendered via React interpolation only —
 // automatic escaping, no dangerouslySetInnerHTML, no markdown/HTML renderer.
 // There is no send button and no send handler: the human copies approved text out.
 export default function DraftReview() {
-  const [items, setItems] = useState<DraftItem[]>([]);
+  const [state, setState] = useState<ListState>(LOADING);
   const [detail, setDetail] = useState<DraftDetail | null>(null);
   const [copied, setCopied] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    void requestPendingDrafts().then((result) => setState(toState(result)));
+  }, []);
 
   useEffect(() => {
-    let alive = true;
-    void fetchPendingDrafts().then((next) => {
-      if (alive) setItems(next);
-    });
-    return () => {
-      alive = false;
-    };
+    // Outcome state lands inside the .then boundary only (no synchronous
+    // setState in the effect body — react-hooks/set-state-in-effect).
+    void requestPendingDrafts().then((result) => setState(toState(result)));
   }, []);
 
   async function open(id: string) {
     setCopied(false);
-    const res = await fetch(`/api/drafts/${id}`);
-    if (!res.ok) return;
-    setDetail((await res.json()) as DraftDetail);
+    setDetailError(null);
+    setActionError(null);
+    try {
+      setDetail(await fetchJson<DraftDetail>(`/api/drafts/${id}`));
+    } catch {
+      setDetailError("Couldn't open that draft — the request failed.");
+    }
   }
 
   async function decide(id: string, action: "approve" | "reject") {
-    const res = await fetch(`/api/drafts/${id}/${action}`, { method: "POST" });
-    if (!res.ok) return;
-    setDetail(null);
-    void fetchPendingDrafts().then((next) => setItems(next));
+    setActionError(null);
+    try {
+      await fetchJson(`/api/drafts/${id}/${action}`, { method: "POST" });
+      setDetail(null);
+      load();
+    } catch {
+      setActionError("That action failed on the server — try again.");
+    }
   }
 
   async function copyBody() {
@@ -64,24 +87,39 @@ export default function DraftReview() {
       <p className="text-xs text-slate-500">
         Drafts are never sent. Approve, then copy the text into your mail client.
       </p>
+      {state.phase === "error" && (
+        <ErrorBanner
+          message="Couldn't load drafts — the server request failed."
+          onRetry={() => {
+            setState(LOADING);
+            load();
+          }}
+        />
+      )}
+      {state.phase === "ready" && state.items.length === 0 && !detail && (
+        <p className="text-sm text-slate-400">No pending drafts.</p>
+      )}
       <ul className="space-y-2">
-        {items.map((item) => (
-          <li key={item.id} className="rounded-lg bg-slate-900 p-3 text-sm">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-medium">{item.sender}</span>
-              <button onClick={() => void open(item.id)} className="text-sky-400 hover:underline">
-                Review
-              </button>
-            </div>
-            <div className="mt-1">{item.subject}</div>
-          </li>
-        ))}
+        {state.phase === "ready" &&
+          state.items.map((item) => (
+            <li key={item.id} className="rounded-lg bg-slate-900 p-3 text-sm">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium">{item.sender}</span>
+                <button onClick={() => void open(item.id)} className="text-sky-400 hover:underline">
+                  Review
+                </button>
+              </div>
+              <div className="mt-1">{item.subject}</div>
+            </li>
+          ))}
       </ul>
+      {detailError && <p role="alert" className="text-sm text-red-300">{detailError}</p>}
       {detail && (
         <div className="rounded-lg bg-slate-900 p-4 text-sm">
           <div className="font-medium">{detail.sender}</div>
           <div className="mt-1">{detail.subject}</div>
           <pre className="mt-3 whitespace-pre-wrap font-sans text-slate-200">{detail.body}</pre>
+          {actionError && <p role="alert" className="mt-2 text-red-300">{actionError}</p>}
           <div className="mt-3 flex gap-2">
             <button
               onClick={() => void decide(detail.id, "approve")}

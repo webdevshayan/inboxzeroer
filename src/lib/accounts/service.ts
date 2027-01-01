@@ -40,6 +40,13 @@ export function toView(row: Row): AccountView {
   };
 }
 
+/** libsql UNIQUE violations become the contract CONFLICT envelope. */
+function rethrowIfConflict(err: unknown): void {
+  const e = err as Error & { cause?: Error };
+  const msg = `${e?.message ?? ""} ${e?.cause?.message ?? ""}`;
+  if (msg.includes("UNIQUE")) throw new ApiError("CONFLICT", "account already exists");
+}
+
 export function decryptPassword(row: Row): ImapAccount {
   const key = getEnv().ENCRYPTION_KEY_BYTES;
   const aad = accountAad(row.id, row.imapUser);
@@ -81,25 +88,76 @@ export async function createAccount(
   const aad = accountAad(id, input.imapUser);
   const passwordEncrypted = sealSecret(getEnv().ENCRYPTION_KEY_BYTES, input.password, aad);
   try {
-    const rows = await db
-      .insert(accounts)
-      .values({
-        id,
-        userId,
-        imapHost: input.imapHost,
-        imapPort: input.imapPort,
-        imapUser: input.imapUser,
-        passwordEncrypted,
-        createdAt: Date.now(),
-      })
-      .returning();
-    return toView(rows[0]!);
+    return await insertAccount(db, userId, input, passwordEncrypted, id);
   } catch (err) {
-    const e = err as Error & { cause?: Error };
-    const msg = `${e?.message ?? ""} ${e?.cause?.message ?? ""}`;
-    if (msg.includes("UNIQUE")) throw new ApiError("CONFLICT", "account already exists");
+    rethrowIfConflict(err);
     throw err;
   }
+}
+
+async function insertAccount(
+  db: DrizzleDb,
+  userId: string,
+  input: AccountInput,
+  passwordEncrypted: string,
+  id: string,
+): Promise<AccountView> {
+  const rows = await db
+    .insert(accounts)
+    .values({
+      id,
+      userId,
+      imapHost: input.imapHost,
+      imapPort: input.imapPort,
+      imapUser: input.imapUser,
+      passwordEncrypted,
+      createdAt: Date.now(),
+    })
+    .returning();
+  return toView(rows[0]!);
+}
+
+/** Patch + decrypt into the full next credential set. */
+function mergePatch(row: Row, patch: Partial<AccountInput>): AccountInput {
+  return {
+    imapHost: patch.imapHost ?? row.imapHost,
+    imapPort: patch.imapPort ?? row.imapPort,
+    imapUser: patch.imapUser ?? row.imapUser,
+    password: patch.password ?? openSecret(
+      getEnv().ENCRYPTION_KEY_BYTES,
+      row.passwordEncrypted,
+      accountAad(row.id, row.imapUser),
+    ),
+  };
+}
+
+function credentialsChanged(row: Row, next: AccountInput, patch: Partial<AccountInput>): boolean {
+  return (
+    next.imapHost !== row.imapHost ||
+    next.imapPort !== row.imapPort ||
+    next.imapUser !== row.imapUser ||
+    patch.password !== undefined
+  );
+}
+
+async function persistAccountUpdate(
+  db: DrizzleDb,
+  row: Row,
+  next: AccountInput,
+): Promise<AccountView> {
+  const aad = accountAad(row.id, next.imapUser);
+  const passwordEncrypted = sealSecret(getEnv().ENCRYPTION_KEY_BYTES, next.password, aad);
+  const rows = await db
+    .update(accounts)
+    .set({
+      imapHost: next.imapHost,
+      imapPort: next.imapPort,
+      imapUser: next.imapUser,
+      passwordEncrypted,
+    })
+    .where(eq(accounts.id, row.id))
+    .returning();
+  return toView(rows[0]!);
 }
 
 export async function updateAccount(
@@ -111,46 +169,18 @@ export async function updateAccount(
 ): Promise<AccountView> {
   const row = await findAccount(db, userId, accountId);
   if (!row) throw new ApiError("NOT_FOUND", "unknown account");
-  const next: AccountInput = {
-    imapHost: patch.imapHost ?? row.imapHost,
-    imapPort: patch.imapPort ?? row.imapPort,
-    imapUser: patch.imapUser ?? row.imapUser,
-    password: patch.password ?? openSecret(
-      getEnv().ENCRYPTION_KEY_BYTES,
-      row.passwordEncrypted,
-      accountAad(row.id, row.imapUser),
-    ),
-  };
-  const credentialsChanged =
-    next.imapHost !== row.imapHost ||
-    next.imapPort !== row.imapPort ||
-    next.imapUser !== row.imapUser ||
-    patch.password !== undefined;
-  if (credentialsChanged) {
+  const next = mergePatch(row, patch);
+  if (credentialsChanged(row, next, patch)) {
     try {
       await checkImap({ ...next });
     } catch {
       throw new ApiError("IMAP_UNREACHABLE", "IMAP connect or auth failed");
     }
   }
-  const aad = accountAad(row.id, next.imapUser);
-  const passwordEncrypted = sealSecret(getEnv().ENCRYPTION_KEY_BYTES, next.password, aad);
   try {
-    const rows = await db
-      .update(accounts)
-      .set({
-        imapHost: next.imapHost,
-        imapPort: next.imapPort,
-        imapUser: next.imapUser,
-        passwordEncrypted,
-      })
-      .where(eq(accounts.id, row.id))
-      .returning();
-    return toView(rows[0]!);
+    return await persistAccountUpdate(db, row, next);
   } catch (err) {
-    const e = err as Error & { cause?: Error };
-    const msg = `${e?.message ?? ""} ${e?.cause?.message ?? ""}`;
-    if (msg.includes("UNIQUE")) throw new ApiError("CONFLICT", "account already exists");
+    rethrowIfConflict(err);
     throw err;
   }
 }

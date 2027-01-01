@@ -79,6 +79,37 @@ async function labelOne(
   return "labeled";
 }
 
+/** Label one pending email: archive rules first (zero LLM), then classify. */
+async function labelPendingRow(
+  db: DrizzleDb,
+  userId: string,
+  row: typeof emails.$inferSelect,
+  rules: StoredRule[],
+  deps: SyncDeps,
+  start: number,
+): Promise<"labeled" | "failed"> {
+  if (autoArchiveHit(rules, row.sender, row.subject)) {
+    await db.update(emails).set({ labelAuto: ARCHIVE_LABEL }).where(eq(emails.id, row.id));
+    return "labeled";
+  }
+  if (Date.now() - start > SYNC_BUDGET_MS) {
+    return "failed"; // budget exhausted — retried on the next sync
+  }
+  try {
+    return await labelOne(
+      db,
+      userId,
+      row.id,
+      { sender: row.sender, subject: row.subject, snippet: row.snippet }, // triage fields ONLY
+      rules,
+      deps,
+    );
+  } catch (err) {
+    if (!(err instanceof ClassifyStepError)) throw err;
+    return "failed"; // label stays NULL, email retried next sync
+  }
+}
+
 /** Classify emails still missing a label: archive rules first (zero LLM calls). */
 async function labelPending(
   db: DrizzleDb,
@@ -95,32 +126,42 @@ async function labelPending(
   let labeled = 0;
   let failed = 0;
   for (const row of pending) {
-    if (autoArchiveHit(rules, row.sender, row.subject)) {
-      await db.update(emails).set({ labelAuto: ARCHIVE_LABEL }).where(eq(emails.id, row.id));
-      labeled += 1;
-      continue;
-    }
-    if (Date.now() - start > SYNC_BUDGET_MS) {
-      failed += 1; // budget exhausted — retried on the next sync
-      continue;
-    }
-    try {
-      const outcome = await labelOne(
-        db,
-        userId,
-        row.id,
-        { sender: row.sender, subject: row.subject, snippet: row.snippet }, // triage fields ONLY
-        rules,
-        deps,
-      );
-      if (outcome === "labeled") labeled += 1;
-      else failed += 1; // budget skip: counted, retried next sync
-    } catch (err) {
-      if (!(err instanceof ClassifyStepError)) throw err;
-      failed += 1; // label stays NULL, email retried next sync
-    }
+    if ((await labelPendingRow(db, userId, row, rules, deps, start)) === "labeled") labeled += 1;
+    else failed += 1; // budget skip: counted, retried next sync
   }
   return { labeled, failed };
+}
+
+/** Draft one email + transactional draft_id linkage; false = step failure. */
+async function draftOneEmail(
+  db: DrizzleDb,
+  email: typeof emails.$inferSelect,
+  deps: SyncDeps,
+): Promise<boolean> {
+  try {
+    const { body } = await deps.draft({
+      sender: email.sender,
+      subject: email.subject,
+      snippet: email.snippet,
+    });
+    const draftId = crypto.randomUUID(), now = Date.now();
+    // Bidirectional invariant: one transaction writes draft + emails.draft_id.
+    await db.transaction(async (tx) => {
+      await tx.insert(drafts).values({
+        id: draftId,
+        emailId: email.id,
+        body,
+        status: "pending",
+        createdAt: now,
+        updatedAt: now,
+      });
+      await tx.update(emails).set({ draftId }).where(eq(emails.id, email.id));
+    });
+    return true;
+  } catch (err) {
+    if (!(err instanceof DraftStepError)) throw err;
+    return false; // no draft row written on failure
+  }
 }
 
 /** Draft every classified non-archived email lacking one; failures degrade only. */
@@ -138,30 +179,7 @@ async function draftForClassified(db: DrizzleDb, accountId: string, deps: SyncDe
   let failed = 0;
   for (const row of targets) {
     if (!row.labelAuto) continue; // NULL label rows are excluded by ne() — safety net
-    try {
-      const { body } = await deps.draft({
-        sender: row.sender,
-        subject: row.subject,
-        snippet: row.snippet,
-      });
-      const draftId = crypto.randomUUID();
-      const now = Date.now();
-      // Bidirectional invariant: one transaction writes draft + emails.draft_id.
-      await db.transaction(async (tx) => {
-        await tx.insert(drafts).values({
-          id: draftId,
-          emailId: row.id,
-          body,
-          status: "pending",
-          createdAt: now,
-          updatedAt: now,
-        });
-        await tx.update(emails).set({ draftId }).where(eq(emails.id, row.id));
-      });
-    } catch (err) {
-      if (!(err instanceof DraftStepError)) throw err;
-      failed += 1; // no draft row written on failure
-    }
+    if (!(await draftOneEmail(db, row, deps))) failed += 1;
   }
   return failed;
 }
