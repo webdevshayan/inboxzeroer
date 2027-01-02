@@ -23,3 +23,13 @@ npm-debug.log*
 .vercel
 *.tsbuildinfo
 next-env.d.ts
+
+# secrets & local state — fleet standard (audit 2027-01-02)
+*.keystore
+*.jks
+*.p12
+*.key
+id_rsa*
+.aws/
+.vercel/
+!.env.example
